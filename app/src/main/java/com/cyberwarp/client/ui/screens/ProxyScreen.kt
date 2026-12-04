@@ -93,7 +93,14 @@ private fun LocalProxyCard(
     var auth by remember(base) { mutableStateOf(cfg.authEnabled) }
     var user by remember(base) { mutableStateOf(cfg.username) }
     var pass by remember(base) { mutableStateOf(cfg.password) }
-
+            val running by TunnelRuntime.proxyStatus.collectAsStateWithLifecycle()
+        if (running.isNotEmpty()) {
+            CyberCard {
+                Text("Running listeners", style = MaterialTheme.typography.titleMedium)
+                running.forEach { (name, where) -> InfoRow(name, where) }
+            }
+        }
+        
     val portInt = port.toIntOrNull()?.takeIf { it in 1..65535 }
     val valid = v4.isNotBlank() && v6.isNotBlank() && portInt != null &&
         (!auth || (user.isNotBlank() && pass.isNotBlank()))
