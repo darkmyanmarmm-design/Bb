@@ -4,7 +4,7 @@ import com.cyberwarp.client.data.model.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 
-/** Process-wide live state written by TunnelService, read by ViewModels. */
+/** Process-wide live state written by TunnelService/engines, read by ViewModels. */
 object TunnelRuntime {
     const val WINDOW = 60
 
@@ -15,6 +15,10 @@ object TunnelRuntime {
     val error = MutableStateFlow<String?>(null)
     /** True while the kill switch keeps the VPN up and blackholes traffic after a failure. */
     val blocked = MutableStateFlow(false)
+    /** Listener name -> bound addresses, e.g. "SOCKS5" -> "127.0.0.1:1080, [::1]:1080". */
+    val proxyStatus = MutableStateFlow<Map<String, String>>(emptyMap())
+    /** Set before an intentional teardown so the resulting TUN closure isn't treated as a failure. */
+    @Volatile var expectedStop = false
 
     fun push(s: TrafficSample) = traffic.update { (it + s).takeLast(WINDOW) }
 
