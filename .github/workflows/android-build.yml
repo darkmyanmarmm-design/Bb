@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: write   # needed to attach APKs to releases on tags
 
 concurrency:
   group: android-build-${{ github.ref }}
@@ -23,7 +23,7 @@ jobs:
       KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
 
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v4
 
       - name: Set up JDK 21
@@ -32,16 +32,14 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-        with:
-          cmdline-version: "16.0"
-
+      # The runner image already ships the Android SDK (ANDROID_HOME) and sdkmanager.
       - name: Install Android SDK packages
         run: |
-          sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
 
-      - name: Set up Gradle
+      # Caches ~/.gradle (dependencies + wrapper) keyed on build files.
+      - name: Set up Gradle (with cache)
         uses: gradle/actions/setup-gradle@v4
 
       - name: Make gradlew executable
@@ -56,6 +54,8 @@ jobs:
       - name: Build debug APK
         run: ./gradlew assembleDebug --stacktrace
 
+      # With secrets: signed with your keystore. Without: falls back to the debug key
+      # (see app/build.gradle.kts), so an installable APK is always produced.
       - name: Build release APK
         run: ./gradlew assembleRelease --stacktrace
 
