@@ -39,7 +39,6 @@ jobs:
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           echo "Using SDK at: $SDK_ROOT"
 
-          # Pre-accept licenses so Gradle can also auto-install anything missing.
           mkdir -p "$SDK_ROOT/licenses"
           echo -e "\n24333f8a63b6825ea9c5514f83c2829b004d1fee" > "$SDK_ROOT/licenses/android-sdk-license"
           echo -e "\n84831b9409646a918e30573bab4c9c91346d8abd" > "$SDK_ROOT/licenses/android-sdk-preview-license"
@@ -53,12 +52,23 @@ jobs:
             echo "sdkmanager not found; relying on Gradle to auto-install SDK packages."
           fi
 
-      # Caches ~/.gradle (dependencies + wrapper) keyed on build files.
+      # Installs Gradle 8.11.1 on PATH (also handles dependency caching).
+      # Used when the repo has no Gradle wrapper committed.
       - name: Set up Gradle (with cache)
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
 
-      - name: Make gradlew executable
-        run: chmod +x ./gradlew
+      # Prefer the committed wrapper if present, otherwise use the installed Gradle.
+      - name: Select Gradle command
+        run: |
+          if [ -f ./gradlew ]; then
+            chmod +x ./gradlew
+            echo "GRADLE_CMD=./gradlew" >> "$GITHUB_ENV"
+          else
+            echo "No gradlew found; using installed gradle 8.11.1"
+            echo "GRADLE_CMD=gradle" >> "$GITHUB_ENV"
+          fi
 
       - name: Decode keystore (optional)
         if: ${{ env.KEYSTORE_BASE64 != '' }}
@@ -67,12 +77,12 @@ jobs:
           echo "KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
 
       - name: Build debug APK
-        run: ./gradlew assembleDebug --stacktrace
+        run: $GRADLE_CMD assembleDebug --stacktrace
 
       # With secrets: signed with your keystore. Without: falls back to the debug key
       # (see app/build.gradle.kts), so an installable APK is always produced.
       - name: Build release APK
-        run: ./gradlew assembleRelease --stacktrace
+        run: $GRADLE_CMD assembleRelease --stacktrace
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
