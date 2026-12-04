@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import com.cyberwarp.client.service.TunnelRuntime
 
 class ProxyViewModel(app: Application) : AndroidViewModel(app) {
     private val repo = app.repo
