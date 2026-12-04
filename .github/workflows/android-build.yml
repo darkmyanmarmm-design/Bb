@@ -32,11 +32,26 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      # The runner image already ships the Android SDK (ANDROID_HOME) and sdkmanager.
+      # The runner image ships the Android SDK at $ANDROID_HOME, but sdkmanager is
+      # NOT on PATH, so locate it explicitly.
       - name: Install Android SDK packages
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "Using SDK at: $SDK_ROOT"
+
+          # Pre-accept licenses so Gradle can also auto-install anything missing.
+          mkdir -p "$SDK_ROOT/licenses"
+          echo -e "\n24333f8a63b6825ea9c5514f83c2829b004d1fee" > "$SDK_ROOT/licenses/android-sdk-license"
+          echo -e "\n84831b9409646a918e30573bab4c9c91346d8abd" > "$SDK_ROOT/licenses/android-sdk-preview-license"
+
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -r | head -n1 || true)"
+          if [ -n "$SDKMANAGER" ]; then
+            echo "Found sdkmanager: $SDKMANAGER"
+            yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null || true
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-35" "build-tools;35.0.0"
+          else
+            echo "sdkmanager not found; relying on Gradle to auto-install SDK packages."
+          fi
 
       # Caches ~/.gradle (dependencies + wrapper) keyed on build files.
       - name: Set up Gradle (with cache)
