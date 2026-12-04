@@ -36,10 +36,9 @@ jobs:
         uses: android-actions/setup-android@v3
         with:
           cmdline-version: "16.0"
-          packages: |
-            platform-tools
-            platforms;android-35
-            build-tools;35.0.0
+
+      - name: Install Android SDK packages
+        run: sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
       # Caches ~/.gradle (dependencies + wrapper) keyed on build files.
       - name: Set up Gradle
