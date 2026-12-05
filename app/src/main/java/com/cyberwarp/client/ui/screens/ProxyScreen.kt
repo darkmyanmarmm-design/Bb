@@ -1,17 +1,12 @@
 package com.cyberwarp.client.ui.screens
 
-import android.app.Activity
 import android.app.Application
-import android.net.VpnService
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.AndroidViewModel
@@ -20,31 +15,54 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.cyberwarp.client.data.model.*
 import com.cyberwarp.client.repo
+import com.cyberwarp.client.service.TunnelRuntime
 import com.cyberwarp.client.ui.components.*
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import com.cyberwarp.client.service.TunnelRuntime
 
 class ProxyViewModel(app: Application) : AndroidViewModel(app) {
     private val repo = app.repo
     val state: StateFlow<ProxySettings> =
         repo.proxy.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ProxySettings())
 
+    private val _notice = MutableStateFlow<String?>(null)
+    val notice: StateFlow<String?> = _notice
+
     fun update(t: (ProxySettings) -> ProxySettings) {
         viewModelScope.launch { repo.updateProxy(t) }
+    }
+
+    /** VPN consent granted: persist the toggle. */
+    fun enableVpn() {
+        _notice.value = null
+        update { it.copy(vpnEnabled = true) }
+    }
+
+    fun disableVpn() {
+        _notice.value = null
+        update { it.copy(vpnEnabled = false) }
+    }
+
+    /** VPN consent denied: keep Device Traffic off and tell the user why. */
+    fun onVpnDenied() {
+        _notice.value = "VPN permission denied. Device Traffic stays off; local proxies still work."
+        update { it.copy(vpnEnabled = false) }
     }
 }
 
 @Composable
 fun ProxyScreen(vm: ProxyViewModel = viewModel()) {
     val s by vm.state.collectAsStateWithLifecycle()
-    val ctx = LocalContext.current
+    val notice by vm.notice.collectAsStateWithLifecycle()
+    val running by TunnelRuntime.proxyStatus.collectAsStateWithLifecycle()
 
-    val vpnLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-        if (it.resultCode == Activity.RESULT_OK) vm.update { p -> p.copy(vpnEnabled = true) }
-    }
+    val requestVpn = rememberVpnPermissionRequest(
+        onGranted = { vm.enableVpn() },
+        onDenied = { vm.onVpnDenied() }
+    )
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
@@ -56,18 +74,22 @@ fun ProxyScreen(vm: ProxyViewModel = viewModel()) {
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
         )
 
+        if (running.isNotEmpty()) {
+            CyberCard {
+                Text("Running listeners", style = MaterialTheme.typography.titleMedium)
+                running.forEach { (name, where) -> InfoRow(name, where) }
+            }
+        }
+
         SectionTitle("Device traffic (VPN)")
         CyberCard {
             SwitchRow(
                 "Capture device traffic",
                 "Routes apps through the tunnel using Android VpnService",
                 s.vpnEnabled
-            ) { on ->
-                if (on) {
-                    val consent = VpnService.prepare(ctx)   // null = already authorized
-                    if (consent != null) vpnLauncher.launch(consent)
-                    else vm.update { it.copy(vpnEnabled = true) }
-                } else vm.update { it.copy(vpnEnabled = false) }
+            ) { on -> if (on) requestVpn() else vm.disableVpn() }
+            notice?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             }
         }
 
@@ -93,14 +115,7 @@ private fun LocalProxyCard(
     var auth by remember(base) { mutableStateOf(cfg.authEnabled) }
     var user by remember(base) { mutableStateOf(cfg.username) }
     var pass by remember(base) { mutableStateOf(cfg.password) }
-            val running by TunnelRuntime.proxyStatus.collectAsStateWithLifecycle()
-        if (running.isNotEmpty()) {
-            CyberCard {
-                Text("Running listeners", style = MaterialTheme.typography.titleMedium)
-                running.forEach { (name, where) -> InfoRow(name, where) }
-            }
-        }
-        
+
     val portInt = port.toIntOrNull()?.takeIf { it in 1..65535 }
     val valid = v4.isNotBlank() && v6.isNotBlank() && portInt != null &&
         (!auth || (user.isNotBlank() && pass.isNotBlank()))
