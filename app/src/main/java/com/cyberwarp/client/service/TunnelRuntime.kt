@@ -15,6 +15,8 @@ object TunnelRuntime {
     val error = MutableStateFlow<String?>(null)
     /** True while the kill switch keeps the VPN up and blackholes traffic after a failure. */
     val blocked = MutableStateFlow(false)
+    /** True when Device Traffic needs the system VPN consent that the user has not (or no longer) granted. */
+    val vpnPermissionRequired = MutableStateFlow(false)
     /** Listener name -> bound addresses, e.g. "SOCKS5" -> "127.0.0.1:1080, [::1]:1080". */
     val proxyStatus = MutableStateFlow<Map<String, String>>(emptyMap())
     /** Set before an intentional teardown so the resulting TUN closure isn't treated as a failure. */
