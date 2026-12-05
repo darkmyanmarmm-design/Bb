@@ -97,10 +97,11 @@ class SettingsRepository(context: Context) {
     }
 
     companion object {
-        // Placeholder endpoints; replace with real values from your registration flow.
+        // WireGuard first: it is the protocol the built-in engine can actually run.
+        // Open a profile's editor to generate/register its WARP keys.
         val DEFAULT_PROFILES = listOf(
-            Profile("default-masque", "WARP Auto (MASQUE)", "Auto / Nearest", "162.159.198.2:443", Protocol.MASQUE, "Everyday"),
-            Profile("default-wg", "WARP WireGuard", "Auto / Nearest", "engage.cloudflareclient.com:2408", Protocol.WIREGUARD, "Compatibility")
+            Profile("default-wg", "WARP WireGuard", "Auto / Nearest", "engage.cloudflareclient.com:2408", Protocol.WIREGUARD, "Everyday"),
+            Profile("default-masque", "WARP Auto (MASQUE)", "Auto / Nearest", "162.159.198.2:443", Protocol.MASQUE, "Experimental")
         )
     }
 }
