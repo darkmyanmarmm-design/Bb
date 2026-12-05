@@ -28,11 +28,13 @@ import kotlin.random.Random
  *  - UDP: one [UdpSession] per (src port, dst ip, dst port) flow, with idle expiry.
  *  - IPv6 and ICMP are dropped (IPv6 drop prevents leaks; apps fall back to IPv4).
  *
+ * [mtu] must match the MTU configured on the TUN interface (see WarpVpnService).
  * The TUN fd stays owned by WarpVpnService; this class never closes it.
  */
 class TunForwarder(
     private val tun: ParcelFileDescriptor,
     private val outbound: Outbound,
+    private val mtu: Int,
     private val onFatal: (String) -> Unit
 ) {
     private companion object {
@@ -43,7 +45,6 @@ class TunForwarder(
         const val PSH = 0x08
         const val ACK = 0x10
         const val WINDOW = 65535
-        const val OUR_MSS = 1460
         const val MAX_TCP = 4096
         const val TCP_IDLE_MS = 30 * 60_000L
         const val UDP_IDLE_MS = 60_000L
@@ -57,6 +58,7 @@ class TunForwarder(
 
     private val input = FileInputStream(tun.fileDescriptor)
     private val output = FileOutputStream(tun.fileDescriptor)
+    private val ourMss = (mtu - 40).coerceIn(536, 1460)
     private val outLock = Any()
     private val tcp = ConcurrentHashMap<TcpKey, TcpFlow>()
     private val udp = ConcurrentHashMap<UdpKey, UdpFlow>()
@@ -159,7 +161,7 @@ class TunForwarder(
             Net.pool.execute {
                 while (alive) {
                     val p = s.receive() ?: break
-                    if (p.data.size > 1472) continue                    // would exceed the TUN MTU
+                    if (p.data.size > mtu - 28) continue                // would exceed the TUN MTU
                     last = System.currentTimeMillis()
                     Traffic.down.addAndGet(p.data.size.toLong())
                     sendUdp(key.dstIp, key.dstPort, key.clientIp, key.clientPort, p.data)
@@ -233,7 +235,7 @@ class TunForwarder(
                     if (i + 1 >= to) break
                     val len = b[i + 1].toInt() and 0xFF
                     if (len < 2) break
-                    if (kind == 2 && len == 4 && i + 3 < to) return minOf(u16(b, i + 2), OUR_MSS)
+                    if (kind == 2 && len == 4 && i + 3 < to) return minOf(u16(b, i + 2), ourMss)
                     i += len
                 }
             }
@@ -244,7 +246,7 @@ class TunForwarder(
     private inner class TcpFlow(val key: TcpKey, val clientIsn: Long, clientMss: Int) {
         private val lock = ReentrantLock()
         private val cond = lock.newCondition()
-        private val segSize = minOf(clientMss, OUR_MSS).coerceAtLeast(64)
+        private val segSize = minOf(clientMss, ourMss).coerceAtLeast(64)
         private val isn = Random.nextLong() and MASK
         private val writeQ = LinkedBlockingQueue<Seg>()
 
@@ -281,7 +283,7 @@ class TunForwarder(
             lock.withLock {
                 if (!alive) { runCatching { s.close() }; return }
                 connected = true
-                emit(SYN or ACK, isn, clientNext, mss = OUR_MSS)
+                emit(SYN or ACK, isn, clientNext, mss = ourMss)
                 ourSeq = add(ourSeq, 1)
             }
             Net.pool.execute { writerLoop(s) }
@@ -289,7 +291,7 @@ class TunForwarder(
         }
 
         fun resendSynAck() = lock.withLock {
-            if (connected && alive && sdiff(clientAcked, add(isn, 1)) < 0) emit(SYN or ACK, isn, clientNext, mss = OUR_MSS)
+            if (connected && alive && sdiff(clientAcked, add(isn, 1)) < 0) emit(SYN or ACK, isn, clientNext, mss = ourMss)
         }
 
         // ---- upstream -> client
