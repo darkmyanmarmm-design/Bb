@@ -1,25 +1,17 @@
 package com.cyberwarp.client.ui.screens
 
-import android.app.Activity
 import android.app.Application
-import android.net.VpnService
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -48,11 +40,13 @@ data class HomeUiState(
     val history: List<TrafficSample> = emptyList(),
     val details: ConnectionDetails = ConnectionDetails(),
     val blocked: Boolean = false,
-    val error: String? = null
+    val error: String? = null,
+    val permissionRequired: Boolean = false
 )
 
 private data class HomeConfig(
-    val profile: Profile, val killSwitch: Boolean, val vpn: Boolean, val blocked: Boolean, val error: String?
+    val profile: Profile, val killSwitch: Boolean, val vpn: Boolean,
+    val blocked: Boolean, val error: String?, val permissionRequired: Boolean
 )
 
 class HomeViewModel(app: Application) : AndroidViewModel(app) {
@@ -70,16 +64,41 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
-    private val config = combine(
-        repo.activeProfile, repo.settings, repo.proxy, TunnelRuntime.blocked, TunnelRuntime.error
-    ) { p, s, px, b, e -> HomeConfig(p, s.killSwitch, px.vpnEnabled, b, e) }
+    private val flags = combine(
+        TunnelRuntime.blocked, TunnelRuntime.error, TunnelRuntime.vpnPermissionRequired
+    ) { b, e, p -> Triple(b, e, p) }
+
+    private val config = combine(repo.activeProfile, repo.settings, repo.proxy, flags) { p, s, px, f ->
+        HomeConfig(p, s.killSwitch, px.vpnEnabled, f.first, f.second, f.third)
+    }
 
     val state: StateFlow<HomeUiState> = combine(runtime, config) { r, c ->
-        r.copy(profile = c.profile, killSwitch = c.killSwitch, vpnEnabled = c.vpn, blocked = c.blocked, error = c.error)
+        r.copy(
+            profile = c.profile, killSwitch = c.killSwitch, vpnEnabled = c.vpn,
+            blocked = c.blocked, error = c.error, permissionRequired = c.permissionRequired
+        )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), HomeUiState())
 
-    fun connect() = TunnelService.connect(getApplication())
+    /** Call only once VPN consent is granted (or Device Traffic is off). */
+    fun connect() {
+        TunnelRuntime.vpnPermissionRequired.value = false
+        TunnelService.connect(getApplication())
+    }
+
     fun disconnect() = TunnelService.disconnect(getApplication())
+
+    fun onVpnPermissionDenied() {
+        TunnelRuntime.error.value =
+            "VPN permission was denied. Device traffic can't be captured without it."
+        TunnelRuntime.vpnPermissionRequired.value = true
+    }
+
+    fun useProxiesOnly() {
+        TunnelRuntime.vpnPermissionRequired.value = false
+        TunnelRuntime.error.value = null
+        viewModelScope.launch { repo.updateProxy { it.copy(vpnEnabled = false) } }
+    }
+
     fun setKillSwitch(on: Boolean) {
         viewModelScope.launch { repo.updateSettings { it.copy(killSwitch = on) } }
     }
@@ -91,17 +110,16 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
 @Composable
 fun HomeScreen(vm: HomeViewModel = viewModel()) {
     val s by vm.state.collectAsStateWithLifecycle()
-    val ctx = LocalContext.current
 
-    val vpnLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-        if (it.resultCode == Activity.RESULT_OK) vm.connect()
-    }
+    // VpnService.prepare() -> system dialog -> RESULT_OK -> connect. Denial surfaces in the UI state.
+    val requestVpn = rememberVpnPermissionRequest(
+        onGranted = { vm.connect() },
+        onDenied = { vm.onVpnPermissionDenied() }
+    )
 
+    fun startConnect() { if (s.vpnEnabled) requestVpn() else vm.connect() }
     fun toggle() {
-        if (s.connection == ConnectionState.Disconnected && !s.blocked) {
-            val consent = if (s.vpnEnabled) VpnService.prepare(ctx) else null
-            if (consent != null) vpnLauncher.launch(consent) else vm.connect()
-        } else vm.disconnect()
+        if (s.connection == ConnectionState.Disconnected && !s.blocked) startConnect() else vm.disconnect()
     }
 
     Column(
@@ -128,17 +146,28 @@ fun HomeScreen(vm: HomeViewModel = viewModel()) {
             }
         }
 
-        if (s.blocked) {
-            CyberCard {
+        when {
+            s.permissionRequired -> CyberCard {
+                Text("VPN permission needed", color = CyberRed, fontWeight = FontWeight.SemiBold)
+                Text(
+                    s.error ?: "Android requires your approval before an app can capture device traffic.",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = { startConnect() }) { Text("Grant permission") }
+                    OutlinedButton(onClick = vm::useProxiesOnly) { Text("Use proxies only") }
+                }
+            }
+            s.blocked -> CyberCard {
                 Text("Kill Switch is blocking traffic", color = CyberRed, fontWeight = FontWeight.SemiBold)
                 Text(s.error ?: "The tunnel dropped.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = vm::connect) { Text("Reconnect") }
+                    Button(onClick = { startConnect() }) { Text("Reconnect") }
                     OutlinedButton(onClick = vm::disconnect) { Text("Release block") }
                 }
             }
-        } else if (s.error != null && s.connection == ConnectionState.Disconnected) {
-            Text("Last error: ${s.error}", color = CyberRed, style = MaterialTheme.typography.bodySmall)
+            s.error != null && s.connection == ConnectionState.Disconnected ->
+                Text("Last error: ${s.error}", color = CyberRed, style = MaterialTheme.typography.bodySmall)
         }
 
         TrafficCard(s.history)
