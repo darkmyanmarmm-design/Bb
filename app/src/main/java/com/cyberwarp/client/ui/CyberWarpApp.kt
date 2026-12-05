@@ -74,7 +74,8 @@ fun CyberWarpApp() {
                 arguments = listOf(navArgument("id") { type = NavType.StringType })
             ) { ProfileEditorScreen(onBack = { nav.popBackStack() }) }
             composable(Tab.Proxy.route) { ProxyScreen() }
-            composable(Tab.Settings.route) { SettingsScreen() }
+                        composable(Tab.Settings.route) { SettingsScreen(onOpenApps = { nav.navigate("apps") }) }
+            composable("apps") { AppRulesScreen(onBack = { nav.popBackStack() }) }
         }
     }
 }
