@@ -79,12 +79,13 @@ fun SettingsScreen(onOpenApps: () -> Unit, vm: SettingsViewModel = viewModel()) 
             }
         }
 
-        SectionTitle("WARP keys")
+                SectionTitle("Per-app rules")
         CyberCard {
             Text(
-                "WARP keys, registration and endpoint are per profile. Open Profiles and tap the pencil on a profile to view, copy, regenerate, register or edit them.",
+                "Choose which apps use the VPN, or which ones bypass it.",
                 style = MaterialTheme.typography.bodyMedium
             )
+            OutlinedButton(onClick = onOpenApps) { Text("Configure apps") }
         }
 
         SectionTitle("Startup")
