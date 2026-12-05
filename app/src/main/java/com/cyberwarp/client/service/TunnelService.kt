@@ -12,17 +12,20 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.cyberwarp.client.MainActivity
 import com.cyberwarp.client.R
+import com.cyberwarp.client.data.WarpConfig
 import com.cyberwarp.client.data.model.ConnectionState
 import com.cyberwarp.client.data.model.ProxySettings
 import com.cyberwarp.client.repo
+import com.cyberwarp.client.warpConfig
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 
 /**
- * Foreground service that orchestrates: (optional) TUN via WarpVpnService ->
+ * Foreground service that orchestrates: WarpConfig -> (optional) TUN via WarpVpnService ->
  * TunnelEngine -> LocalProxyRunner, and publishes state/errors to TunnelRuntime.
+ * The UI is responsible for obtaining VPN consent first; this service re-checks it as a safety net.
  */
 class TunnelService : Service() {
 
@@ -61,6 +64,7 @@ class TunnelService : Service() {
             TunnelRuntime.expectedStop = false
             TunnelRuntime.error.value = null
             TunnelRuntime.blocked.value = false
+            TunnelRuntime.vpnPermissionRequired.value = false
             TunnelRuntime.connection.value = ConnectionState.Connecting
             try {
                 val profile = repo.activeProfile.first()
@@ -72,15 +76,21 @@ class TunnelService : Service() {
                 }
                 checkChain(proxy)
 
+                // WARP keys + endpoint settings: generated on first use, validated every time.
+                val warp = applicationContext.warpConfig.current().withProxyPorts(proxy)
+                warp.requireValid()
+
                 Engines.tunnel.stop(); Engines.proxies.stop()
 
                 var tun: ParcelFileDescriptor? = null
                 if (proxy.vpnEnabled) {
-                    check(VpnService.prepare(this@TunnelService) == null) {
-                        "VPN permission missing. Toggle Device Traffic off and on again on the Proxy tab."
+                    // Safety net: the UI should already have run the consent flow.
+                    if (VpnService.prepare(this@TunnelService) != null) {
+                        TunnelRuntime.vpnPermissionRequired.value = true
+                        error("VPN permission not granted. Open CyberWarp and approve the VPN request.")
                     }
                     WarpVpnService.tunnelFd.value = null
-                    startVpn(full = Engines.tunnel.capturesAllTraffic)
+                    startService(WarpVpnService.startIntent(this@TunnelService, Engines.tunnel.capturesAllTraffic, warp))
                     tun = withTimeoutOrNull(5_000) { WarpVpnService.tunnelFd.filterNotNull().first() }
                         ?: error("VPN interface could not be established")
                 } else {
@@ -94,6 +104,7 @@ class TunnelService : Service() {
                     socks = proxy.socks.takeIf { it.enabled },
                     http = proxy.http.takeIf { it.enabled },
                     chain = proxy.chain.takeIf { it.enabled },
+                    warp = warp,
                     tun = tun
                 )
                 val details = Engines.tunnel.start(cfg)
@@ -106,9 +117,7 @@ class TunnelService : Service() {
                 updateNotification("Connected · ${profile.name}")
 
                 coroutineScope {
-                    // Real rx/tx deltas, once a second.
                     launch { Engines.tunnel.trafficFlow().collect { TunnelRuntime.push(it) } }
-                    // Real exit IPs through the actual egress path.
                     launch {
                         val (v4, v6) = Engines.tunnel.probeExit(settings.ipPreference)
                         TunnelRuntime.details.update { it.copy(exitIpv4 = v4, exitIpv6 = v6) }
@@ -147,7 +156,10 @@ class TunnelService : Service() {
         val vpn = repo.proxy.first().vpnEnabled && VpnService.prepare(this) == null
         if (killSwitch && vpn) {
             // Kill switch: keep a full-route TUN that nobody reads -> device traffic is dropped.
-            startVpn(full = true)
+            // If the stored WARP config is invalid, the VPN interface falls back to default addresses.
+            val stored = applicationContext.warpConfig.current()
+            val warp = if (stored.validate() == null) stored else WarpConfig()
+            startService(WarpVpnService.startIntent(this, true, warp))
             TunnelRuntime.blocked.value = true
             TunnelRuntime.connection.value = ConnectionState.Disconnected
             updateNotification("Kill Switch active · traffic blocked")
@@ -173,13 +185,6 @@ class TunnelService : Service() {
         TunnelRuntime.connection.value = ConnectionState.Disconnected
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
-    }
-
-    private fun startVpn(full: Boolean) {
-        startService(
-            Intent(this, WarpVpnService::class.java)
-                .setAction(WarpVpnService.ACTION_START)
-                .putExtra(WarpVpnService.EXTRA_FULL, full))
     }
 
     private fun notification(text: String): Notification {
