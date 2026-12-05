@@ -12,6 +12,7 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.cyberwarp.client.MainActivity
 import com.cyberwarp.client.R
+import com.cyberwarp.client.appRules
 import com.cyberwarp.client.data.WarpConfig
 import com.cyberwarp.client.data.model.ConnectionState
 import com.cyberwarp.client.data.model.ProxySettings
@@ -30,7 +31,7 @@ import java.net.UnknownHostException
 /**
  * Foreground service: active profile -> engine selection -> (optional) TUN via WarpVpnService ->
  * engine -> LocalProxyRunner, publishing state/errors to TunnelRuntime.
- * The UI obtains VPN consent first; this service re-checks it as a safety net.
+ * The UI obtains VPN consent first (VpnService.prepare); this service re-checks it as a safety net.
  */
 class TunnelService : Service() {
 
@@ -76,6 +77,7 @@ class TunnelService : Service() {
                 val profile = repo.activeProfile.first()
                 val settings = repo.settings.first()
                 val proxy = repo.proxy.first()
+                val rules = applicationContext.appRules.current()
 
                 require(proxy.vpnEnabled || proxy.socks.enabled || proxy.http.enabled) {
                     "Nothing to run: enable Device Traffic (VPN) or a local proxy on the Proxy tab."
@@ -83,27 +85,27 @@ class TunnelService : Service() {
                 checkChain(proxy)
 
                 Engines.stopAll()
-                val engine = Engines.select(profile, proxy.vpnEnabled)   // throws for MASQUE + Device Traffic
+                val engine = Engines.select(profile, proxy.vpnEnabled)   // throws if MASQUE has no native library
                 val isWg = engine === Engines.wireguard
+                val usesWarp = isWg || engine === Engines.masque
 
-                // Per-profile WARP keys (generated on first use) and settings; validated before anything starts.
-                val warp: WarpConfig = (if (isWg) applicationContext.warpAccounts.loadOrCreate(profile.id) else WarpConfig())
+                // Per-profile WARP account (keys generated on first use). Only WireGuard needs a fully valid config.
+                val warp: WarpConfig = (if (usesWarp) applicationContext.warpAccounts.loadOrCreate(profile.id) else WarpConfig())
                     .withProxyPorts(proxy)
                 if (isWg) warp.requireValid()
 
-                // Resolve the WARP endpoint BEFORE the TUN exists, otherwise DNS would enter the tunnel.
+                // Resolve the WireGuard endpoint BEFORE the TUN exists, otherwise DNS would enter the tunnel.
                 val endpoint = if (isWg) resolveEndpoint(warp) else null
 
                 var tun: ParcelFileDescriptor? = null
                 if (proxy.vpnEnabled) {
-                    // Safety net: the UI should already have run the consent flow.
                     if (VpnService.prepare(this@TunnelService) != null) {
                         TunnelRuntime.vpnPermissionRequired.value = true
                         error("VPN permission not granted. Open CyberWarp and approve the VPN request.")
                     }
                     WarpVpnService.tunnelFd.value = null
                     startService(WarpVpnService.startIntent(
-                        this@TunnelService, engine.capturesAllTraffic, warp, engine.routesOwnTraffic))
+                        this@TunnelService, engine.capturesAllTraffic, warp, engine.routesOwnTraffic, rules))
                     tun = withTimeoutOrNull(5_000) { WarpVpnService.tunnelFd.filterNotNull().first() }
                         ?: error("VPN interface could not be established")
                 } else {
@@ -120,7 +122,7 @@ class TunnelService : Service() {
                     endpoint = endpoint,
                     tun = tun
                 )
-                val details = engine.start(cfg)                      // WireGuard: returns after the first handshake
+                val details = engine.start(cfg)                      // WireGuard/MASQUE: returns once the tunnel is up
                 Engines.proxies.start(cfg.socks, cfg.http, cfg.chain, cfg.ipPreference)   // throws if a port is taken
 
                 TunnelRuntime.details.value = details
@@ -186,8 +188,9 @@ class TunnelService : Service() {
         val killSwitch = repo.settings.first().killSwitch
         val vpn = repo.proxy.first().vpnEnabled && VpnService.prepare(this) == null
         if (afterConnect && killSwitch && vpn) {
-            // Full-route TUN that nobody reads -> device traffic is dropped until reconnect/release.
-            startService(WarpVpnService.startIntent(this, true, WarpConfig(), routeSelf = false))
+            // Full-route TUN that nobody reads -> traffic of the covered apps is dropped until reconnect/release.
+            val rules = applicationContext.appRules.current()
+            startService(WarpVpnService.startIntent(this, true, WarpConfig(), routeSelf = false, rules = rules))
             TunnelRuntime.blocked.value = true
             TunnelRuntime.connection.value = ConnectionState.Disconnected
             updateNotification("Kill Switch active · traffic blocked")
