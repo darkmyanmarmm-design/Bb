@@ -78,9 +78,12 @@ fun SettingsScreen(vm: SettingsViewModel = viewModel()) {
             }
         }
 
+        SectionTitle("WARP / WireGuard")
+        WarpConfigSection()
+
         SectionTitle("Startup")
         CyberCard {
-            SwitchRow("Auto-connect on boot", "Reconnects after the device restarts", s.autoConnect) { on ->
+            SwitchRow("Auto-connect on boot", "Reconnects after the device restarts (needs VPN permission granted once)", s.autoConnect) { on ->
                 vm.update { it.copy(autoConnect = on) }
             }
         }
