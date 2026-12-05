@@ -38,7 +38,8 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
 }
 
 @Composable
-fun SettingsScreen(vm: SettingsViewModel = viewModel()) {
+@Composable
+fun SettingsScreen(onOpenApps: () -> Unit, vm: SettingsViewModel = viewModel()) {
     val s by vm.state.collectAsStateWithLifecycle()
     val ctx = LocalContext.current
     val version = runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName }.getOrNull() ?: "?"
