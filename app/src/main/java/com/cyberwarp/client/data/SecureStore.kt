@@ -23,6 +23,11 @@ class SecureStore(context: Context, private val fileName: String = "cyberwarp_se
         _state.value = _state.value + values
     }
 
+    fun remove(key: String) {
+        prefs.edit().remove(key).apply()
+        _state.value = _state.value - key
+    }
+
     private fun create(ctx: Context): SharedPreferences = try {
         open(ctx)
     } catch (e: Exception) {
