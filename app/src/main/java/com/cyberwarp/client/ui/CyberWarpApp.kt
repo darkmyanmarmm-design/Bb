@@ -22,7 +22,12 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
-import com.cyberwarp.client.ui.screens.*
+import com.cyberwarp.client.ui.screens.AppRulesScreen
+import com.cyberwarp.client.ui.screens.HomeScreen
+import com.cyberwarp.client.ui.screens.ProfileEditorScreen
+import com.cyberwarp.client.ui.screens.ProfilesScreen
+import com.cyberwarp.client.ui.screens.ProxyScreen
+import com.cyberwarp.client.ui.screens.SettingsScreen
 
 private enum class Tab(val route: String, val label: String, val icon: ImageVector) {
     Home("home", "Home", Icons.Rounded.Home),
@@ -32,6 +37,7 @@ private enum class Tab(val route: String, val label: String, val icon: ImageVect
 }
 
 private const val EDITOR_ROUTE = "profile/{id}"
+private const val APPS_ROUTE = "apps"
 
 @Composable
 fun CyberWarpApp() {
@@ -43,10 +49,13 @@ fun CyberWarpApp() {
         if (Build.VERSION.SDK_INT >= 33) notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
 
+    // Full-screen pages (editor, per-app list) hide the bottom bar.
+    val showBottomBar = current != EDITOR_ROUTE && current != APPS_ROUTE
+
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         bottomBar = {
-            if (current != EDITOR_ROUTE) {
+            if (showBottomBar) {
                 NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
                     Tab.entries.forEach { t ->
                         NavigationBarItem(
@@ -68,14 +77,27 @@ fun CyberWarpApp() {
     ) { pad ->
         NavHost(nav, startDestination = Tab.Home.route, modifier = Modifier.padding(pad)) {
             composable(Tab.Home.route) { HomeScreen() }
-            composable(Tab.Profiles.route) { ProfilesScreen(onEdit = { id -> nav.navigate("profile/$id") }) }
+
+            composable(Tab.Profiles.route) {
+                ProfilesScreen(onEdit = { id -> nav.navigate("profile/$id") })
+            }
+
             composable(
                 EDITOR_ROUTE,
                 arguments = listOf(navArgument("id") { type = NavType.StringType })
-            ) { ProfileEditorScreen(onBack = { nav.popBackStack() }) }
+            ) {
+                ProfileEditorScreen(onBack = { nav.popBackStack() })
+            }
+
             composable(Tab.Proxy.route) { ProxyScreen() }
-                        composable(Tab.Settings.route) { SettingsScreen(onOpenApps = { nav.navigate("apps") }) }
-            composable("apps") { AppRulesScreen(onBack = { nav.popBackStack() }) }
+
+            composable(Tab.Settings.route) {
+                SettingsScreen(onOpenApps = { nav.navigate(APPS_ROUTE) })
+            }
+
+            composable(APPS_ROUTE) {
+                AppRulesScreen(onBack = { nav.popBackStack() })
+            }
         }
     }
 }
