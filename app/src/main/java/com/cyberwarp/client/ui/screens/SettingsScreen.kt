@@ -53,7 +53,7 @@ fun SettingsScreen(vm: SettingsViewModel = viewModel()) {
         CyberCard {
             SwitchRow(
                 "Block traffic when tunnel drops",
-                "With Device Traffic on, the VPN stays up and drops packets until you reconnect or release it",
+                "With Device Traffic on, an established tunnel that dies keeps the VPN up and drops packets until you reconnect or release it",
                 s.killSwitch
             ) { on -> vm.update { it.copy(killSwitch = on) } }
             OutlinedButton(onClick = {
@@ -78,8 +78,13 @@ fun SettingsScreen(vm: SettingsViewModel = viewModel()) {
             }
         }
 
-        SectionTitle("WARP / WireGuard")
-        WarpConfigSection()
+        SectionTitle("WARP keys")
+        CyberCard {
+            Text(
+                "WARP keys, registration and endpoint are per profile. Open Profiles and tap the pencil on a profile to view, copy, regenerate, register or edit them.",
+                style = MaterialTheme.typography.bodyMedium
+            )
+        }
 
         SectionTitle("Startup")
         CyberCard {
