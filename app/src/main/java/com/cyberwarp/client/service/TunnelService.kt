@@ -16,16 +16,21 @@ import com.cyberwarp.client.data.WarpConfig
 import com.cyberwarp.client.data.model.ConnectionState
 import com.cyberwarp.client.data.model.ProxySettings
 import com.cyberwarp.client.repo
-import com.cyberwarp.client.warpConfig
+import com.cyberwarp.client.warpAccounts
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import java.io.IOException
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.UnknownHostException
 
 /**
- * Foreground service that orchestrates: WarpConfig -> (optional) TUN via WarpVpnService ->
- * TunnelEngine -> LocalProxyRunner, and publishes state/errors to TunnelRuntime.
- * The UI is responsible for obtaining VPN consent first; this service re-checks it as a safety net.
+ * Foreground service: active profile -> engine selection -> (optional) TUN via WarpVpnService ->
+ * engine -> LocalProxyRunner, publishing state/errors to TunnelRuntime.
+ * The UI obtains VPN consent first; this service re-checks it as a safety net.
  */
 class TunnelService : Service() {
 
@@ -61,6 +66,7 @@ class TunnelService : Service() {
         job?.cancel()
         job = scope.launch {
             val repo = applicationContext.repo
+            var tunnelUp = false
             TunnelRuntime.expectedStop = false
             TunnelRuntime.error.value = null
             TunnelRuntime.blocked.value = false
@@ -76,11 +82,17 @@ class TunnelService : Service() {
                 }
                 checkChain(proxy)
 
-                // WARP keys + endpoint settings: generated on first use, validated every time.
-                val warp = applicationContext.warpConfig.current().withProxyPorts(proxy)
-                warp.requireValid()
+                Engines.stopAll()
+                val engine = Engines.select(profile, proxy.vpnEnabled)   // throws for MASQUE + Device Traffic
+                val isWg = engine === Engines.wireguard
 
-                Engines.tunnel.stop(); Engines.proxies.stop()
+                // Per-profile WARP keys (generated on first use) and settings; validated before anything starts.
+                val warp: WarpConfig = (if (isWg) applicationContext.warpAccounts.loadOrCreate(profile.id) else WarpConfig())
+                    .withProxyPorts(proxy)
+                if (isWg) warp.requireValid()
+
+                // Resolve the WARP endpoint BEFORE the TUN exists, otherwise DNS would enter the tunnel.
+                val endpoint = if (isWg) resolveEndpoint(warp) else null
 
                 var tun: ParcelFileDescriptor? = null
                 if (proxy.vpnEnabled) {
@@ -90,11 +102,11 @@ class TunnelService : Service() {
                         error("VPN permission not granted. Open CyberWarp and approve the VPN request.")
                     }
                     WarpVpnService.tunnelFd.value = null
-                    startService(WarpVpnService.startIntent(this@TunnelService, Engines.tunnel.capturesAllTraffic, warp))
+                    startService(WarpVpnService.startIntent(
+                        this@TunnelService, engine.capturesAllTraffic, warp, engine.routesOwnTraffic))
                     tun = withTimeoutOrNull(5_000) { WarpVpnService.tunnelFd.filterNotNull().first() }
                         ?: error("VPN interface could not be established")
                 } else {
-                    // Proxies only: make sure no stale TUN is left from an earlier session.
                     stopService(Intent(this@TunnelService, WarpVpnService::class.java))
                 }
 
@@ -105,34 +117,49 @@ class TunnelService : Service() {
                     http = proxy.http.takeIf { it.enabled },
                     chain = proxy.chain.takeIf { it.enabled },
                     warp = warp,
+                    endpoint = endpoint,
                     tun = tun
                 )
-                val details = Engines.tunnel.start(cfg)
+                val details = engine.start(cfg)                      // WireGuard: returns after the first handshake
                 Engines.proxies.start(cfg.socks, cfg.http, cfg.chain, cfg.ipPreference)   // throws if a port is taken
 
                 TunnelRuntime.details.value = details
                 TunnelRuntime.traffic.value = emptyList()
                 TunnelRuntime.connectedSince.value = System.currentTimeMillis()
                 TunnelRuntime.connection.value = ConnectionState.Connected
+                tunnelUp = true
                 updateNotification("Connected · ${profile.name}")
 
                 coroutineScope {
-                    launch { Engines.tunnel.trafficFlow().collect { TunnelRuntime.push(it) } }
+                    launch { engine.trafficFlow().collect { TunnelRuntime.push(it) } }
                     launch {
-                        val (v4, v6) = Engines.tunnel.probeExit(settings.ipPreference)
+                        val (v4, v6) = engine.probeExit(settings.ipPreference)
                         TunnelRuntime.details.update { it.copy(exitIpv4 = v4, exitIpv6 = v6) }
                     }
                     // Suspends until the engine reports a fatal error, then fails this scope.
-                    val msg = Engines.tunnel.failures.first()
+                    val msg = engine.failures.first()
                     throw IllegalStateException(msg)
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e("TunnelService", "tunnel failed", e)
-                onFailure(e)
+                onFailure(e, afterConnect = tunnelUp)
             }
         }
+    }
+
+    private suspend fun resolveEndpoint(w: WarpConfig): InetSocketAddress = withContext(Dispatchers.IO) {
+        val addrs = try {
+            InetAddress.getAllByName(w.endpointHost).toList()
+        } catch (e: UnknownHostException) {
+            emptyList()
+        }
+        val chosen = addrs.firstOrNull { it is Inet4Address }
+            ?: addrs.firstOrNull()
+            ?: w.endpointIpV4.takeIf { it.isNotBlank() }?.let { InetAddress.getByName(it) }
+            ?: throw IOException("Cannot resolve WARP endpoint ${w.endpointHost}. Check your internet connection.")
+        InetSocketAddress(chosen, w.endpointPort)
     }
 
     /** A chain that points back at our own listeners would loop forever. */
@@ -146,20 +173,21 @@ class TunnelService : Service() {
         }
     }
 
-    private suspend fun onFailure(e: Exception) {
+    /**
+     * Kill switch only engages when an *established* tunnel dies. Config errors and a failed first
+     * handshake just shut down with an error, so a bad setting never blackholes the device.
+     */
+    private suspend fun onFailure(e: Exception, afterConnect: Boolean) {
         if (TunnelRuntime.expectedStop) { shutdown(); return }
         TunnelRuntime.error.value = e.message ?: e.javaClass.simpleName
-        runCatching { Engines.tunnel.stop(); Engines.proxies.stop() }
+        runCatching { Engines.stopAll() }
         TunnelRuntime.resetSession()
         val repo = applicationContext.repo
         val killSwitch = repo.settings.first().killSwitch
         val vpn = repo.proxy.first().vpnEnabled && VpnService.prepare(this) == null
-        if (killSwitch && vpn) {
-            // Kill switch: keep a full-route TUN that nobody reads -> device traffic is dropped.
-            // If the stored WARP config is invalid, the VPN interface falls back to default addresses.
-            val stored = applicationContext.warpConfig.current()
-            val warp = if (stored.validate() == null) stored else WarpConfig()
-            startService(WarpVpnService.startIntent(this, true, warp))
+        if (afterConnect && killSwitch && vpn) {
+            // Full-route TUN that nobody reads -> device traffic is dropped until reconnect/release.
+            startService(WarpVpnService.startIntent(this, true, WarpConfig(), routeSelf = false))
             TunnelRuntime.blocked.value = true
             TunnelRuntime.connection.value = ConnectionState.Disconnected
             updateNotification("Kill Switch active · traffic blocked")
@@ -173,7 +201,7 @@ class TunnelService : Service() {
         job?.cancel()
         job = scope.launch {
             TunnelRuntime.connection.value = ConnectionState.Disconnecting
-            runCatching { Engines.tunnel.stop(); Engines.proxies.stop() }
+            runCatching { Engines.stopAll() }
             shutdown()
         }
     }
