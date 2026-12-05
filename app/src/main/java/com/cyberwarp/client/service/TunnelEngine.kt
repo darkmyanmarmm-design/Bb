@@ -57,6 +57,7 @@ interface LocalProxyRunner {
 object Engines {
     val forwarding = ForwardingTunnelEngine()
     val wireguard = WireGuardTunnelEngine()
+    val masque = NativeMasqueEngine()
     val proxies: LocalProxyRunner = ForwardingProxyRunner()
 
     /** The engine chosen by the last [select]. */
@@ -67,17 +68,15 @@ object Engines {
         val e: TunnelEngine = when {
             !deviceTraffic -> forwarding
             profile.protocol == Protocol.WIREGUARD -> wireguard
-            else -> throw IllegalStateException(
-                "MASQUE / HTTP3 needs a native QUIC core that is not bundled in this build. " +
-                    "Switch the profile to WireGuard (Profiles, then the pencil), or turn Device Traffic off to use the local proxies only."
-            )
+            profile.protocol == Protocol.MASQUE && NativeMasque.isAvailable() -> masque
+            else -> throw IllegalStateException(NativeMasque.MISSING)
         }
         tunnel = e
         return e
     }
 
     suspend fun stopAll() {
-        forwarding.stop(); wireguard.stop(); proxies.stop()
+        forwarding.stop(); wireguard.stop(); masque.stop(); proxies.stop()
     }
 }
 
