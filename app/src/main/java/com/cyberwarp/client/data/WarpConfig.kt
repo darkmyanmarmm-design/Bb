@@ -4,7 +4,7 @@ import com.cyberwarp.client.data.model.ProxySettings
 import com.cyberwarp.client.net.literalBytes
 
 /**
- * Everything a WireGuard/WARP core needs. Persisted by [WarpConfigManager].
+ * Everything a WireGuard/WARP core needs for one profile. Persisted (encrypted) by [WarpRegistrationManager].
  * [socksPort]/[httpPort] are a snapshot of the enabled local proxies at connect time (not persisted).
  */
 data class WarpConfig(
@@ -17,6 +17,17 @@ data class WarpConfig(
     val peerPublicKey: String = CLOUDFLARE_PEER_KEY,
     val endpointHost: String = DEFAULT_ENDPOINT_HOST,
     val endpointPort: Int = DEFAULT_ENDPOINT_PORT,
+    /** Fallback IPv4 of the endpoint from registration, used if DNS fails. */
+    val endpointIpV4: String = "",
+    /** 3 bytes (0-255) put into bytes 1..3 of every WireGuard message; empty = zeros. */
+    val reserved: List<Int> = emptyList(),
+    val clientId: String = "",
+    val deviceId: String = "",
+    val token: String = "",
+    val licenseKey: String = "",
+    val accountType: String = "",
+    /** True when these values came from a successful Cloudflare registration of [publicKey]. */
+    val registered: Boolean = false,
     val socksPort: Int? = null,
     val httpPort: Int? = null
 ) {
@@ -24,6 +35,9 @@ data class WarpConfig(
 
     val endpoint: String
         get() = if (endpointHost.contains(':')) "[$endpointHost]:$endpointPort" else "$endpointHost:$endpointPort"
+
+    fun reservedBytes(): ByteArray? =
+        reserved.takeIf { it.size == 3 }?.let { r -> ByteArray(3) { i -> r[i].toByte() } }
 
     /** Returns a user-facing problem description, or null when the config is usable. */
     fun validate(): String? {
@@ -40,6 +54,8 @@ data class WarpConfig(
         if (literalBytes(addressV6)?.size != 16) return "Interface IPv6 address is invalid."
         if (dns.isEmpty() || dns.any { literalBytes(it) == null }) return "DNS servers must be IP addresses."
         if (mtu !in 1280..1500) return "MTU must be between 1280 and 1500."
+        if (reserved.isNotEmpty() && (reserved.size != 3 || reserved.any { it !in 0..255 }))
+            return "Reserved must be three numbers between 0 and 255."
         return null
     }
 
@@ -52,7 +68,8 @@ data class WarpConfig(
         addressV6 = addressV6.substringBefore('/').trim(),
         dns = dns.map { it.trim() }.filter { it.isNotEmpty() },
         peerPublicKey = peerPublicKey.trim(),
-        endpointHost = endpointHost.trim().trim('[', ']')
+        endpointHost = endpointHost.trim().trim('[', ']'),
+        endpointIpV4 = endpointIpV4.trim()
     )
 
     fun withProxyPorts(p: ProxySettings): WarpConfig = copy(
@@ -60,13 +77,14 @@ data class WarpConfig(
         httpPort = p.http.port.takeIf { p.http.enabled }
     )
 
-    /** wg-quick text, ready for a WireGuard core (e.g. wireguard-go / GoBackend). Contains the private key. */
+    /** wg-quick text. Contains the private key. */
     fun toWgQuick(): String = buildString {
         appendLine("[Interface]")
         appendLine("PrivateKey = $privateKey")
         appendLine("Address = $addressV4/32, $addressV6/128")
         appendLine("DNS = ${dns.joinToString(", ")}")
         appendLine("MTU = $mtu")
+        if (reserved.size == 3) appendLine("# Reserved = ${reserved.joinToString(", ")}")
         appendLine()
         appendLine("[Peer]")
         appendLine("PublicKey = $peerPublicKey")
@@ -83,13 +101,43 @@ data class WarpConfig(
         const val DEFAULT_MTU = 1280
         val DEFAULT_DNS = listOf("1.1.1.1", "1.0.0.1", "2606:4700:4700::1111")
 
+        /** "host:port" or "[v6]:port". Returns null when malformed. */
+        fun parseEndpoint(s: String): Pair<String, Int>? {
+            val t = s.trim()
+            if (t.startsWith("[")) {
+                val e = t.indexOf(']')
+                if (e < 0) return null
+                val p = t.substring(e + 1).removePrefix(":").toIntOrNull() ?: return null
+                return t.substring(1, e) to p
+            }
+            val i = t.lastIndexOf(':')
+            if (i <= 0) return null
+            val p = t.substring(i + 1).toIntOrNull() ?: return null
+            return t.substring(0, i) to p
+        }
+
+        /** "12, 34, 56" -> [12, 34, 56]; blank -> empty list; anything else -> null. */
+        fun parseReserved(text: String): List<Int>? {
+            if (text.isBlank()) return emptyList()
+            val parts = text.split(',', ' ', ';').map { it.trim() }.filter { it.isNotEmpty() }
+            val nums = parts.map { it.toIntOrNull() ?: return null }
+            return nums.takeIf { it.size == 3 && it.all { n -> n in 0..255 } }
+        }
+
         /** Parses a wg-quick profile (e.g. from wgcf). Uses the first [Peer]. */
         fun parseWgQuick(text: String): Result<WarpConfig> = runCatching {
             var section = ""
             val iface = mutableMapOf<String, String>()
             val peer = mutableMapOf<String, String>()
+            var reservedComment: List<Int>? = null
             for (raw in text.lineSequence()) {
-                val line = raw.substringBefore('#').trim()
+                val trimmed = raw.trim()
+                if (trimmed.startsWith("#")) {
+                    val m = Regex("""#\s*reserved\s*=\s*(.+)""", RegexOption.IGNORE_CASE).find(trimmed)
+                    if (m != null) reservedComment = parseReserved(m.groupValues[1])
+                    continue
+                }
+                val line = trimmed.substringBefore('#').trim()
                 if (line.isEmpty()) continue
                 if (line.startsWith("[") && line.endsWith("]")) {
                     section = line.substring(1, line.length - 1).trim().lowercase()
@@ -111,7 +159,7 @@ data class WarpConfig(
             val addrs = iface["address"].orEmpty().split(',')
                 .map { it.trim().substringBefore('/') }.filter { it.isNotEmpty() }
             val dnsList = iface["dns"]?.split(',')?.map { it.trim() }?.filter { literalBytes(it) != null }
-            val ep = peer["endpoint"]?.let { splitEndpoint(it) }
+            val ep = peer["endpoint"]?.let { parseEndpoint(it) }
 
             val cfg = d.copy(
                 privateKey = priv.trim(),
@@ -122,24 +170,11 @@ data class WarpConfig(
                 mtu = iface["mtu"]?.toIntOrNull()?.coerceIn(1280, 1500) ?: d.mtu,
                 peerPublicKey = peer["publickey"]?.trim() ?: d.peerPublicKey,
                 endpointHost = ep?.first ?: d.endpointHost,
-                endpointPort = ep?.second ?: d.endpointPort
+                endpointPort = ep?.second ?: d.endpointPort,
+                reserved = reservedComment ?: emptyList()
             )
             cfg.validate()?.let { throw IllegalArgumentException(it) }
             cfg
-        }
-
-        private fun splitEndpoint(s: String): Pair<String, Int>? {
-            val t = s.trim()
-            if (t.startsWith("[")) {
-                val e = t.indexOf(']')
-                if (e < 0) return null
-                val p = t.substring(e + 1).removePrefix(":").toIntOrNull() ?: return null
-                return t.substring(1, e) to p
-            }
-            val i = t.lastIndexOf(':')
-            if (i <= 0) return null
-            val p = t.substring(i + 1).toIntOrNull() ?: return null
-            return t.substring(0, i) to p
         }
     }
 }
