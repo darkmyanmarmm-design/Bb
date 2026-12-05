@@ -38,7 +38,6 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
 }
 
 @Composable
-@Composable
 fun SettingsScreen(onOpenApps: () -> Unit, vm: SettingsViewModel = viewModel()) {
     val s by vm.state.collectAsStateWithLifecycle()
     val ctx = LocalContext.current
@@ -79,13 +78,21 @@ fun SettingsScreen(onOpenApps: () -> Unit, vm: SettingsViewModel = viewModel()) 
             }
         }
 
-                SectionTitle("Per-app rules")
+        SectionTitle("Per-app rules")
         CyberCard {
             Text(
                 "Choose which apps use the VPN, or which ones bypass it.",
                 style = MaterialTheme.typography.bodyMedium
             )
             OutlinedButton(onClick = onOpenApps) { Text("Configure apps") }
+        }
+
+        SectionTitle("WARP keys")
+        CyberCard {
+            Text(
+                "WARP keys, registration and endpoint are per profile. Open Profiles and tap the pencil on a profile to view, copy, regenerate, register or edit them.",
+                style = MaterialTheme.typography.bodyMedium
+            )
         }
 
         SectionTitle("Startup")
