@@ -2,6 +2,7 @@ package com.cyberwarp.client.service
 
 import android.os.ParcelFileDescriptor
 import android.util.Log
+import com.cyberwarp.client.data.WarpConfig
 import com.cyberwarp.client.data.model.*
 import com.cyberwarp.client.net.*
 import kotlinx.coroutines.Dispatchers
@@ -13,24 +14,26 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
 import java.io.InputStream
 
-/** Everything the engine needs to bring a tunnel up. */
+/** Everything the engine needs to bring a tunnel up. [warp] is validated by TunnelService before this is built. */
 data class TunnelConfig(
     val profile: Profile,
     val ipPreference: IpPreference,
     val socks: LocalProxyConfig?,   // null = disabled
     val http: LocalProxyConfig?,    // null = disabled
     val chain: ChainProxyConfig?,   // null = disabled
+    val warp: WarpConfig,           // WireGuard keys, interface addresses, DNS, MTU, peer, endpoint
     val tun: ParcelFileDescriptor?  // TUN from WarpVpnService; null when Device Traffic is off
 )
 
 /**
  * ===================== ENGINE HOOK POINT =====================
  * [ForwardingTunnelEngine] is a real packet forwarder, but its egress is direct/chain.
- * To bring in a WARP core (MASQUE/WireGuard via JNI/gomobile/UniFFI), either:
+ * To bring in a WARP core (WireGuard via wireguard-go/JNI, MASQUE via gomobile/UniFFI), either:
  *   a) keep TunForwarder and make [Outbound.connect]/[Outbound.openUdp] open streams inside the
  *      core's netstack (simplest, also covers the local proxies), or
  *   b) implement this interface and hand `config.tun` to the core (detachFd() if it takes ownership).
- * In both cases sockets the core opens itself must be protect()-ed (SocketProtector) or they loop.
+ * `config.warp` has everything the core needs; `config.warp.toWgQuick()` renders it as a wg-quick profile.
+ * Sockets the core opens itself must be protect()-ed (SocketProtector) or they loop back into the TUN.
  */
 interface TunnelEngine {
     val capturesAllTraffic: Boolean
@@ -64,13 +67,14 @@ class ForwardingTunnelEngine : TunnelEngine {
     @Volatile private var lastChain: ChainProxyConfig? = null
 
     override suspend fun start(config: TunnelConfig): ConnectionDetails {
+        require(config.warp.hasKeys) { "WARP keys are missing." }
         stop()
         _failures.resetReplayCache()
         Traffic.reset()
         lastChain = config.chain
         val outbound = Outbound(config.chain, config.ipPreference)
         config.tun?.let { tun ->
-            forwarder = TunForwarder(tun, outbound) { msg ->
+            forwarder = TunForwarder(tun, outbound, config.warp.mtu) { msg ->
                 Log.e("Engine", msg)
                 _failures.tryEmit(msg)
             }.also { it.start() }
@@ -79,7 +83,9 @@ class ForwardingTunnelEngine : TunnelEngine {
         return ConnectionDetails(
             exitIpv4 = "Checking…",
             exitIpv6 = "Checking…",
-            endpoint = if (c != null) "${c.type.label} ${c.host}:${c.port}" else "Direct (underlying network)",
+            // The WireGuard peer is configured but not dialed until a WG core is plugged into Outbound.
+            endpoint = if (c != null) "${c.type.label} ${c.host}:${c.port}"
+                       else "Direct (peer ${config.warp.endpoint} not used yet)",
             protocol = if (c != null) "Chain · ${c.type.label}" else "Direct · no WARP core"
         )
     }
